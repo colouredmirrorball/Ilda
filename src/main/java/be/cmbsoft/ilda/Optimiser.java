@@ -2,8 +2,6 @@ package be.cmbsoft.ilda;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
-import java.util.stream.Collectors;
 
 import processing.core.PVector;
 
@@ -74,6 +72,17 @@ public class Optimiser
     private List<IldaPoint> dwell(List<IldaPoint> points)
     {
         List<IldaPoint> output = new ArrayList<>();
+        if (points.size() == 1)
+        {
+            // A lone point (eg. a beam) still needs to be displayed
+            IldaPoint point = points.get(0);
+            addBlankedPoints(point, output, settings.blankDwellAmount);
+            if (!point.blanked)
+            {
+                output.add(point);
+            }
+            return output;
+        }
         for (int i = 0; i < points.size() - 1; i++)
         {
             IldaPoint point     = points.get(i);
@@ -160,11 +169,17 @@ public class Optimiser
         return output;
     }
 
+    /**
+     * Removes everything outside the clip bounds. The blanked flag of a point determines whether the segment arriving
+     * at that point is lit, so a lit segment crossing the boundary gets a new point at the boundary: a blanked one
+     * where it enters the canvas and a lit one where it leaves. New points take the colour of the segment's end point
+     * (the one whose colour the segment is drawn in). Blanked segments are never split, as they're invisible anyway.
+     */
     private List<IldaPoint> clip(List<IldaPoint> points)
     {
         List<IldaPoint> output     = new ArrayList<>();
         float[]         clipBounds = settings.getClipBounds();
-        if (clipBounds.length != 4)
+        if (clipBounds == null || clipBounds.length != 4)
         {
             throw new IllegalStateException("Invalid clipping bounds");
         }
@@ -172,180 +187,122 @@ public class Optimiser
         float up    = clipBounds[1];
         float right = clipBounds[2];
         float down  = clipBounds[3];
-        for (int index = 0; index < points.size() - 1; index++)
+        for (int index = 0; index < points.size(); index++)
         {
-            IldaPoint point     = points.get(index);
-            IldaPoint nextPoint = points.get(index + 1);
-
-            PVector position     = point.position;
-            PVector nextPosition = nextPoint.position;
-
-            boolean in     = isIn(position, left, up, right, down);
-            boolean nextIn = isIn(nextPosition, left, up, right, down);
+            IldaPoint point = points.get(index);
+            boolean   in    = isIn(point.position, left, up, right, down);
             if (in)
             {
-                // Always add points in the canvas
+                // Always keep points in the canvas
                 output.add(point);
-
-                if (!nextIn && !nextPoint.blanked)
-                {
-                    // Add an extra point at the location where it goes out of the canvas. This point should be lit.
-                    addIntersectingPoint(output, left, up, right, down, nextPoint, position, nextPosition, false);
-                }
+            }
+            if (index == points.size() - 1)
+            {
+                break;
+            }
+            IldaPoint nextPoint = points.get(index + 1);
+            if (nextPoint.blanked)
+            {
+                continue;
+            }
+            double[] visible = findVisibleInterval(point.position, nextPoint.position, left, up, right, down);
+            if (visible == null)
+            {
+                // Lit segment entirely outside the canvas
+                continue;
+            }
+            boolean nextIn = isIn(nextPoint.position, left, up, right, down);
+            double  tIn    = visible[0];
+            double  tOut   = visible[1];
+            if (!in && !nextIn && tIn >= tOut)
+            {
+                // Segment only grazes a corner of the canvas, nothing to draw
+                continue;
             }
             if (!in)
             {
-                // The next point can be in, or the line can go through the canvas in which case we do need to add a
-                // new point. Though, the current point should not be added!
-                if (nextIn && !nextPoint.blanked)
-                {
-                    // Add an extra point at the location where it goes out of the canvas. This point should be blanked.
-                    addIntersectingPoint(output, left, up, right, down, nextPoint, position, nextPosition, true);
-                }
-                else
-                {
-                    // Verify the line connecting the two out-of-bounds points goes through the canvas. In this edge
-                    // case, we need to add two new points! The first one blanked, the second one not.
-                    addTwoIntersectingPoints(output, left, up, right, down, point, position, nextPosition);
-                }
+                // Travel blanked to the point where the segment enters the canvas
+                output.add(createPointOnSegment(point, nextPoint, tIn, true, left, up, right, down));
             }
-
+            if (!nextIn && tOut > 0)
+            {
+                // Draw up to the point where the segment leaves the canvas
+                output.add(createPointOnSegment(point, nextPoint, tOut, false, left, up, right, down));
+            }
         }
-        processLastPoint(points, output, left, up, right, down);
         return output;
     }
 
-    private void processLastPoint(List<IldaPoint> points, List<IldaPoint> output, float left, float up, float right,
-        float down)
-    {
-        // Don't forget the last point
-        if (!points.isEmpty())
-        {
-            IldaPoint lastPoint = points.get(points.size() - 1);
-            if (lastPoint != null && !lastPoint.blanked && isIn(lastPoint.position, left, up, right, down))
-            {
-                output.add(lastPoint);
-            }
-        }
-    }
-
-    private void addTwoIntersectingPoints(List<IldaPoint> output, float left, float up, float right, float down,
-        IldaPoint point, PVector position, PVector nextPosition)
-    {
-
-        List<PVector> allIntersections = findAllIntersections(position, nextPosition, left, up, right, down);
-        if (allIntersections.size() == 2)
-        {
-            PVector firstIntersection  = allIntersections.get(0);
-            PVector secondIntersection = allIntersections.get(1);
-            // Create the point closest to the first point first to preserve animation order
-            float distToFirst  = firstIntersection.dist(position);
-            float distToSecond = secondIntersection.dist(position);
-            if (distToFirst < distToSecond)
-            {
-                addPoint(output, point, true, firstIntersection);
-                addPoint(output, point, false, secondIntersection);
-            }
-            else
-            {
-                addPoint(output, point, true, secondIntersection);
-                addPoint(output, point, false, firstIntersection);
-            }
-        }
-    }
-
-    private void addIntersectingPoint(List<IldaPoint> output, float left, float up, float right, float down,
-        IldaPoint nextPoint, PVector position, PVector nextPosition, boolean blanked)
-    {
-        PVector intersection = findSingleIntersection(position, nextPosition, left, up, right, down);
-        if (intersection != null)
-        {
-            // Mathematically, intersection should never be null here.
-            addPoint(output, nextPoint, blanked, intersection);
-        }
-    }
-
-    private void addPoint(List<IldaPoint> output, IldaPoint point, boolean blanked, PVector newPointPosition)
-    {
-        IldaPoint newPoint = new IldaPoint(point);
-        newPoint.setPosition(newPointPosition.x, newPointPosition.y, newPoint.getZ());
-        newPoint.setBlanked(blanked);
-        output.add(newPoint);
-    }
-
-    private List<PVector> findAllIntersections(PVector position, PVector nextPosition, float left, float up,
-        float right, float down)
-    {
-        List<PVector> result = new ArrayList<>();
-        result.add(findIntersection(position.x, position.y, nextPosition.x, nextPosition.y, left, down, right, down));
-        result.add(findIntersection(position.x, position.y, nextPosition.x, nextPosition.y, right, up, right, down));
-        result.add(findIntersection(position.x, position.y, nextPosition.x, nextPosition.y, left, up, right, up));
-        result.add(findIntersection(position.x, position.y, nextPosition.x, nextPosition.y, left, up, left, down));
-        return result.stream().filter(Objects::nonNull).collect(Collectors.toList());
-    }
-
-    private PVector findSingleIntersection(PVector position, PVector nextPosition, float left, float up, float right,
-        float down)
-    {
-        // Find the intersection between the line segment between position and nextPosition, and the four edges
-
-        // left edge
-        PVector result = findIntersection(position.x, position.y, nextPosition.x, nextPosition.y, left, up, left, down);
-        if (result == null)
-        {
-            //upper edge edge
-            result = findIntersection(position.x, position.y, nextPosition.x, nextPosition.y, left, up, right, up);
-        }
-        if (result == null)
-        {
-            // right edge
-            result = findIntersection(position.x, position.y, nextPosition.x, nextPosition.y, right, up, right, down);
-        }
-        if (result == null)
-        {
-            // lower edge
-            result = findIntersection(position.x, position.y, nextPosition.x, nextPosition.y, left, down, right, down);
-        }
-        return result;
-    }
-
-    private PVector findIntersection(float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4)
-    {
-        PVector result = null;
-
-        // First line: a1x + b1y = c1
-        double a1 = y2 - y1;
-        double b1 = x1 - x2;
-        double c1 = a1 * x1 + b1 * y1;
-
-        // Second line: a2x + b2y = c2
-        double a2 = y4 - y3;
-        double b2 = x3 - x4;
-        double c2 = a2 * x3 + b2 * y3;
-
-        double determinant = a1 * b2 - a2 * b1;
-        if (determinant == 0)
-        {
-            return null;
-        }
-        double intersectX = (b2 * c1 - b1 * c2) / determinant;
-        double intersectY = (a1 * c2 - a2 * c1) / determinant;
-
-        // Verify point is in the line segments
-        if (min(x1, x2) <= intersectX && intersectX <= max(x1, x2) && min(x3, x4) <= intersectX && intersectX <= max(x3,
-            x4) && min(y1, y2) <= intersectY && intersectY <= max(y1, y2) && min(y3, y4) <= intersectY &&
-            intersectY <= max(y3, y4))
-        {
-            result = new PVector((float) intersectX, (float) intersectY);
-        }
-        return result;
-    }
-
-    private boolean isIn(PVector position, float left, float up, float right, float down)
+    private static boolean isIn(PVector position, float left, float up, float right, float down)
     {
         float x = position.x;
         float y = position.y;
         return x >= left && x <= right && y <= up && y >= down;
+    }
+
+    /**
+     * Liang-Barsky line clipping: finds the part of the segment from p to q that lies inside the bounds.
+     *
+     * @return {tIn, tOut} so that p + t * (q - p) is inside the bounds for tIn &lt;= t &lt;= tOut, or null if no
+     * part of
+     * the segment is inside the bounds
+     */
+    private static double[] findVisibleInterval(PVector p, PVector q, float left, float up, float right, float down)
+    {
+        double   dx   = (double) q.x - p.x;
+        double   dy   = (double) q.y - p.y;
+        double[] dirs = {-dx, dx, -dy, dy};
+        double[] dist = {(double) p.x - left, (double) right - p.x, (double) p.y - down, (double) up - p.y};
+        double   tIn  = 0;
+        double   tOut = 1;
+        for (int i = 0; i < 4; i++)
+        {
+            if (dirs[i] == 0)
+            {
+                // Parallel to this edge: either completely inside or completely outside of it
+                if (dist[i] < 0)
+                {
+                    return null;
+                }
+                continue;
+            }
+            double t = dist[i] / dirs[i];
+            if (dirs[i] < 0)
+            {
+                // Entering across this edge
+                tIn = max(tIn, t);
+            }
+            else
+            {
+                // Leaving across this edge
+                tOut = min(tOut, t);
+            }
+        }
+        if (tIn > tOut)
+        {
+            return null;
+        }
+        return new double[]{tIn, tOut};
+    }
+
+    private static IldaPoint createPointOnSegment(IldaPoint start, IldaPoint end, double t, boolean blanked,
+        float left, float up, float right, float down)
+    {
+        PVector   from     = start.position;
+        PVector   to       = end.position;
+        IldaPoint newPoint = new IldaPoint(end);
+        // Clamp to make sure rounding errors don't put the new point just outside the canvas
+        float x = clamp((float) (from.x + t * ((double) to.x - from.x)), left, right);
+        float y = clamp((float) (from.y + t * ((double) to.y - from.y)), down, up);
+        float z = (float) (from.z + t * ((double) to.z - from.z));
+        newPoint.setPosition(x, y, z);
+        newPoint.setBlanked(blanked);
+        return newPoint;
+    }
+
+    private static float clamp(float value, float low, float high)
+    {
+        return max(low, min(high, value));
     }
 
     private void addAngleDwellPoints(List<IldaPoint> points, int i, IldaPoint previousPoint, IldaPoint point,
