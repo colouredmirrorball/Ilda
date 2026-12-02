@@ -41,25 +41,6 @@ public class OptimisationSettings
         clippingEnabled = true;
     }
 
-    /**
-     * @deprecated never did anything; corner dwell is {@link #getCornerDwellAmount()}
-     */
-    @Deprecated
-    public float getAngleDwellFactor()
-    {
-        return angleDwellFactor;
-    }
-
-    /**
-     * @deprecated never did anything; corner dwell is {@link #setCornerDwellAmount(int)}
-     */
-    @Deprecated
-    public OptimisationSettings setAngleDwellFactor(float angleDwellFactor)
-    {
-        this.angleDwellFactor = angleDwellFactor;
-        return this;
-    }
-
     public boolean isBlankDwell()
     {
         return blankDwell;
