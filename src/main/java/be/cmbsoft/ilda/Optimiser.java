@@ -14,6 +14,10 @@ import static java.lang.Math.min;
 public class Optimiser
 {
 
+    // Squared distance below which two points count as on top of each other: well below the resolution of the ILDA
+    // format (2 / 65536)
+    private static final double MIN_LENGTH_SQ = 1e-12;
+
     private OptimisationSettings settings;
 
     public Optimiser(OptimisationSettings settings)
@@ -51,6 +55,23 @@ public class Optimiser
             points.clear();
             points.addAll(clipped);
         }
+        // Before interpolation, which fills in the new jumps
+        if (settings.isOrderParts())
+        {
+            List<IldaPoint> ordered = orderParts(points);
+            if (ordered != points)
+            {
+                points.clear();
+                points.addAll(ordered);
+            }
+        }
+        // Before interpolation: that spreads points evenly along the straight lines this leaves
+        if (settings.isReduceData())
+        {
+            List<IldaPoint> reduced = reduce(points);
+            points.clear();
+            points.addAll(reduced);
+        }
         if (settings.interpolateBlanked || settings.interpolateLit)
         {
             float           maxDistBlankSQ = settings.maxDistBlank * settings.maxDistBlank;
@@ -59,70 +80,126 @@ public class Optimiser
             points.clear();
             points.addAll(interpolated);
         }
-        if (settings.blankDwell)
+        // After interpolation, which only adds points on straight lines, so it doesn't add corners
+        if (settings.cornerDwellAmount > 0)
+        {
+            List<IldaPoint> cornered = cornerDwell(points);
+            points.clear();
+            points.addAll(cornered);
+        }
+        if (settings.blankDwell || settings.litDwellAmount > 0)
         {
             List<IldaPoint> dwelled = dwell(points);
             points.clear();
             points.addAll(dwelled);
         }
+        // Last: it works on the points as they're sent
+        if (settings.colourShift != 0 && points.size() > 1)
+        {
+            List<IldaPoint> shifted = shiftColours(points, settings.colourShift);
+            points.clear();
+            points.addAll(shifted);
+        }
 
         return points;
     }
 
-    private List<IldaPoint> dwell(List<IldaPoint> points)
+    /**
+     * Puts the lit parts of the frame in an order, and direction, that makes the blanked jumps between them short:
+     * starting with the first part, every next part is the one that starts or ends closest to where the previous one
+     * ended (nearest neighbour). The jump from the end of the frame back to its start counts too, as the frame is
+     * played in a loop. The first part stays first, so the frame starts where it did.
+     * <p>
+     * The blanked points between parts are left out, as the jumps change: interpolation fills the new ones in. When
+     * the frame doesn't get shorter jumps this way, it's returned as it was, blanked points and all.
+     *
+     * @return the same list when nothing changed, a new one otherwise
+     */
+    private static List<IldaPoint> orderParts(List<IldaPoint> points)
     {
-        List<IldaPoint> output = new ArrayList<>();
-        if (points.size() == 1)
+        List<Part> parts = findLitParts(points);
+        if (parts.size() < 2)
         {
-            // A lone point (eg. a beam) still needs to be displayed
-            IldaPoint point = points.get(0);
-            addBlankedPoints(point, output, settings.blankDwellAmount);
-            if (!point.blanked)
-            {
-                output.add(point);
-            }
-            return output;
+            // In a loop, a single part has the same jump either way round
+            return points;
         }
-        for (int i = 0; i < points.size() - 1; i++)
+        List<Part> remaining = new ArrayList<>(parts.subList(1, parts.size()));
+        List<Part> ordered   = new ArrayList<>(parts.size());
+        ordered.add(parts.get(0));
+        PVector position = parts.get(0).end();
+        while (!remaining.isEmpty())
         {
-            IldaPoint point     = points.get(i);
-            IldaPoint nextPoint = points.get(i + 1);
-            if (i == 0)
+            int     closest  = 0;
+            boolean reverse  = false;
+            double  distance = Double.MAX_VALUE;
+            for (int i = 0; i < remaining.size(); i++)
             {
-                addBlankedPoints(point, output, settings.blankDwellAmount);
-                if (!point.blanked)
+                Part   part    = remaining.get(i);
+                double toStart = distanceSquared(position, part.start());
+                double toEnd   = distanceSquared(position, part.end());
+                if (toStart < distance)
                 {
-                    output.add(point);
+                    closest = i;
+                    reverse = false;
+                    distance = toStart;
+                }
+                if (toEnd < distance)
+                {
+                    closest = i;
+                    reverse = true;
+                    distance = toEnd;
                 }
             }
-            else if (point.blanked != nextPoint.blanked)
+            Part next = remaining.remove(closest);
+            if (reverse)
             {
-                if (!point.blanked)
-                {
-                    output.add(point);
-                }
-                addBlankedPoints(point, output, settings.blankDwellAmount);
+                next = next.reversed();
             }
-            else
-            {
-                output.add(point);
-            }
+            ordered.add(next);
+            position = next.end();
         }
-        if (points.size() > 1)
+        if (jumpLength(ordered) >= jumpLength(parts) - 1e-6)
         {
-            output.add(points.get(points.size() - 1));
+            return points;
         }
+        List<IldaPoint> output = new ArrayList<>(points.size());
+        ordered.forEach(part -> output.addAll(part.points()));
         return output;
     }
 
-    private void addBlankedPoints(IldaPoint originalPoint, List<IldaPoint> output, int amount)
+    /**
+     * Removes points in the middle of a straight line, when both parts of the line look the same (same colour, or
+     * both blanked). "Straight" means the direction changes by at most
+     * {@link OptimisationSettings#getReduceDataAngle()}
+     * at the point; floating point positions are rarely exactly on a line, hence the angle. The direction is measured
+     * from the last point that was kept, so a gentle curve isn't flattened into one long line: after a few removed
+     * points the angle to the next point grows past the limit and a point is kept.
+     * <p>
+     * A point on top of its neighbour (a dwell point) is always kept, and so are the first and last point.
+     */
+    private List<IldaPoint> reduce(List<IldaPoint> points)
     {
-        IldaPoint copy = new IldaPoint(originalPoint);
-        copy.setBlanked(true);
-        for (int i = 0; i < amount; i++)
+        if (points.size() < 3)
         {
-            output.add(copy);
+            return new ArrayList<>(points);
         }
+        // Up to (not including) 90 degrees: anything more would also remove points where the beam turns back
+        double          angle  = Math.toRadians(max(0f, min(settings.getReduceDataAngle(), 89f)));
+        double          minCos = Math.cos(angle);
+        List<IldaPoint> output = new ArrayList<>(points.size());
+        IldaPoint       kept   = points.get(0);
+        output.add(kept);
+        for (int i = 1; i < points.size() - 1; i++)
+        {
+            IldaPoint point = points.get(i);
+            if (!isRemovable(kept, point, points.get(i + 1), minCos))
+            {
+                output.add(point);
+                kept = point;
+            }
+        }
+        output.add(points.get(points.size() - 1));
+        return output;
     }
 
     private List<IldaPoint> interpolate(List<IldaPoint> points, float maxDistBlankSQ, float maxDistLitSQ)
@@ -140,22 +217,21 @@ public class Optimiser
                 if (settings.interpolateBlanked && point.blanked && distancePreviousSQ > maxDistBlankSQ ||
                     settings.interpolateLit && !point.blanked && distancePreviousSQ > maxDistLitSQ)
                 {
-                    List<IldaPoint> addedPoints       = new ArrayList<>();
-                    double          dist              = Math.sqrt(distancePreviousSQ);
-                    double          maxDist           =
-                        previousPoint.blanked ? settings.maxDistBlank : settings.maxDistLit;
-                    int             addedPointsAmount = (int) (dist / maxDist);
+                    // The segment arriving at a point has that point's state, so its step goes by the point too
+                    double dist    = Math.sqrt(distancePreviousSQ);
+                    double maxDist = point.blanked ? settings.maxDistBlank : settings.maxDistLit;
+                    // Evenly spaced, no step longer than maxDist, and no extra point on top of the end point
+                    int steps = (int) Math.ceil(dist / maxDist);
 
-                    for (int j = 1; j <= addedPointsAmount; j++)
+                    for (int j = 1; j < steps; j++)
                     {
                         IldaPoint newPoint = new IldaPoint(point);
-                        float     factor   = (float) (1 - (dist - j * maxDist) / dist);
+                        float factor = (float) j / steps;
                         newPoint.setPosition(previousPoint.getX() + (point.getX() - previousPoint.getX()) * factor,
                             previousPoint.getY() + (point.getY() - previousPoint.getY()) * factor,
                             previousPoint.getZ() + (point.getZ() - previousPoint.getZ()) * factor);
-                        addedPoints.add(j - 1, newPoint);
+                        output.add(newPoint);
                     }
-                    output.addAll(addedPoints);
                 }
                 output.add(point);
 
@@ -167,6 +243,302 @@ public class Optimiser
         }
 
         return output;
+    }
+
+    /**
+     * Adds lit copies of the points where a lit line turns a corner, so the scanners can slow down, turn and speed up
+     * again without rounding the corner off. Sharper corners need more time, so they get more points: the change in
+     * velocity at a corner, for a constant speed, goes with sin(turn / 2), which is 0 for a straight line and 1 for
+     * turning back. Turns up to {@link OptimisationSettings#getCornerDwellAngle()} get nothing, and from there the
+     * amount rises gradually up to {@link OptimisationSettings#getCornerDwellAmount()} for turning back.
+     * <p>
+     * That threshold is what tells corners and curves apart. A curve turns a little at every point (a circle of 36
+     * points turns 10 degrees at each), a corner turns a lot at a single one. Interpolation only adds points on
+     * straight lines, so it doesn't change the turns. A curve drawn with so few points that each turns more than the
+     * threshold is drawn as a polygon by the scanners too, and gets its corners sharpened like one.
+     * <p>
+     * Only corners within a lit part count: where the beam turns on or off, the blank and lit dwell take care of it.
+     * Points on top of each other (dwell points, colour changes) count as one point, at the last of them.
+     */
+    private List<IldaPoint> cornerDwell(List<IldaPoint> points)
+    {
+        int             size      = points.size();
+        double          threshold = Math.sin(Math.toRadians(max(0f, min(settings.cornerDwellAngle, 179f)) / 2));
+        List<IldaPoint> output    = new ArrayList<>(size);
+        for (int i = 0; i < size; i++)
+        {
+            IldaPoint point = points.get(i);
+            output.add(point);
+            if (point.blanked || i == 0 || i == size - 1)
+            {
+                continue;
+            }
+            IldaPoint next = points.get(i + 1);
+            if (next.blanked || calculateDistanceSquared(point, next) < MIN_LENGTH_SQ)
+            {
+                // The beam turns off after this point, or a point on top of this one comes next
+                continue;
+            }
+            // Back to the first point somewhere else, as long as the line arriving there is lit
+            int previous = i - 1;
+            while (previous > 0 && !points.get(previous).blanked
+                && calculateDistanceSquared(points.get(previous), point) < MIN_LENGTH_SQ)
+            {
+                previous--;
+            }
+            IldaPoint from = points.get(previous);
+            if (calculateDistanceSquared(from, point) < MIN_LENGTH_SQ)
+            {
+                continue;
+            }
+            double sharpness = sinHalfTurn(from, point, next);
+            if (sharpness > threshold)
+            {
+                int amount = (int) Math.round(
+                    settings.cornerDwellAmount * (sharpness - threshold) / (1 - threshold));
+                for (int j = 0; j < amount; j++)
+                {
+                    output.add(new IldaPoint(point));
+                }
+            }
+        }
+        return output;
+    }
+
+    /**
+     * Adds dwell points where the beam turns on and off, so the scanners can keep up:
+     * <ul>
+     *     <li>where it turns on: {@link OptimisationSettings#getBlankDwellAmount() blanked points}, so the scanners
+     *     get there before the laser lights up (also at the start of the frame, as it's reached with a jump);</li>
+     *     <li>where it turns off (also at the end of the frame): first {@link OptimisationSettings#getLitDwellAmount()
+     *     lit points}, so the scanners reach the end of the line before the laser goes off, then blanked points, so
+     *     they settle before jumping away.</li>
+     * </ul>
+     * The blanked state of a point says whether the segment arriving at it is lit, so the beam turns on after a
+     * blanked point that's followed by a lit one, and off after a lit point that's followed by a blanked one.
+     */
+    private List<IldaPoint> dwell(List<IldaPoint> points)
+    {
+        int             blankAmount = settings.blankDwell ? settings.blankDwellAmount : 0;
+        int             litAmount   = settings.litDwellAmount;
+        List<IldaPoint> output      = new ArrayList<>();
+        if (points.size() == 1)
+        {
+            // A lone point (eg. a beam) still needs to be displayed, and gets no lit dwell: it's all dwell
+            IldaPoint point = points.get(0);
+            if (point.blanked)
+            {
+                output.add(point);
+                addCopies(point, output, blankAmount - 1, true);
+            }
+            else
+            {
+                addCopies(point, output, blankAmount, true);
+                output.add(point);
+            }
+            return output;
+        }
+        for (int i = 0; i < points.size(); i++)
+        {
+            IldaPoint point = points.get(i);
+            IldaPoint next  = i + 1 < points.size() ? points.get(i + 1) : null;
+            if (point.blanked)
+            {
+                output.add(point);
+                if (i == 0 || next != null && !next.blanked)
+                {
+                    // The point itself counts as one of the dwell points
+                    addCopies(point, output, blankAmount - 1, true);
+                }
+            }
+            else
+            {
+                if (i == 0)
+                {
+                    // Reached with a jump from the end of the previous frame
+                    addCopies(point, output, blankAmount, true);
+                }
+                output.add(point);
+                if (next == null || next.blanked)
+                {
+                    addCopies(point, output, litAmount, false);
+                    addCopies(point, output, blankAmount, true);
+                }
+            }
+        }
+        return output;
+    }
+
+    /**
+     * Moves the colours (including blanking) along the points, so every point gets the colour of the point
+     * {@code shift} places earlier: positive delays the colours, negative brings them forward. The frame is played
+     * in a loop, so colours shifted past one end come back in at the other.
+     * <p>
+     * Makes new points: the originals may be shared with other frames (or other outputs, with a different shift).
+     */
+    private static List<IldaPoint> shiftColours(List<IldaPoint> points, int shift)
+    {
+        int             size   = points.size();
+        List<IldaPoint> output = new ArrayList<>(size);
+        for (int i = 0; i < size; i++)
+        {
+            IldaPoint source = points.get(Math.floorMod(i - shift, size));
+            IldaPoint point  = new IldaPoint(points.get(i));
+            point.colour = source.colour;
+            point.blanked = source.blanked;
+            point.palIndex = source.palIndex;
+            output.add(point);
+        }
+        return output;
+    }
+
+    /**
+     * The lit parts of a frame, in order. A part that starts the frame lit starts where its first point is.
+     */
+    private static List<Part> findLitParts(List<IldaPoint> points)
+    {
+        List<Part> parts = new ArrayList<>();
+        int        i     = 0;
+        while (i < points.size())
+        {
+            if (points.get(i).blanked)
+            {
+                i++;
+                continue;
+            }
+            int first = i;
+            while (i < points.size() && !points.get(i).blanked)
+            {
+                i++;
+            }
+            List<IldaPoint> part  = new ArrayList<>(i - first + 1);
+            IldaPoint       start = new IldaPoint(points.get(Math.max(first - 1, 0)));
+            start.blanked = true;
+            part.add(start);
+            part.addAll(points.subList(first, i));
+            parts.add(new Part(part));
+        }
+        return parts;
+    }
+
+    private static double distanceSquared(PVector a, PVector b)
+    {
+        double dx = (double) a.x - b.x;
+        double dy = (double) a.y - b.y;
+        double dz = (double) a.z - b.z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    /**
+     * The length of all blanked jumps between the parts, including the one from the last back to the first.
+     */
+    private static double jumpLength(List<Part> parts)
+    {
+        double length = 0;
+        for (int i = 0; i < parts.size(); i++)
+        {
+            length += Math.sqrt(distanceSquared(parts.get(i).end(), parts.get((i + 1) % parts.size()).start()));
+        }
+        return length;
+    }
+
+    /**
+     * Whether a point can be left out, so a line goes from the previous point straight to the next one.
+     */
+    private static boolean isRemovable(IldaPoint previous, IldaPoint point, IldaPoint next, double minCos)
+    {
+        // The segment arriving at a point is drawn in that point's colour, so without the point the whole line is
+        // drawn like the segment arriving at the next one: the segment arriving at the point must look the same
+        if (point.blanked != next.blanked || !point.blanked && point.colour != next.colour)
+        {
+            return false;
+        }
+        double ax      = (double) point.getX() - previous.getX();
+        double ay      = (double) point.getY() - previous.getY();
+        double az      = (double) point.getZ() - previous.getZ();
+        double bx      = (double) next.getX() - point.getX();
+        double by      = (double) next.getY() - point.getY();
+        double bz      = (double) next.getZ() - point.getZ();
+        double lengthA = ax * ax + ay * ay + az * az;
+        double lengthB = bx * bx + by * by + bz * bz;
+        if (lengthA < MIN_LENGTH_SQ || lengthB < MIN_LENGTH_SQ)
+        {
+            // Repeated points are dwell points: they're there on purpose
+            return false;
+        }
+        // cos(angle between the two directions) >= minCos, without dividing
+        double dot = ax * bx + ay * by + az * bz;
+        return dot > 0 && dot * dot >= minCos * minCos * lengthA * lengthB;
+    }
+
+    /**
+     * sin(turn / 2), where turn is the change of direction at a point: 0 going straight on, 1 turning back. From
+     * cos(turn) with the half angle formula, so no trigonometry is needed.
+     */
+    private static double sinHalfTurn(IldaPoint previous, IldaPoint point, IldaPoint next)
+    {
+        double ax  = (double) point.getX() - previous.getX();
+        double ay  = (double) point.getY() - previous.getY();
+        double az  = (double) point.getZ() - previous.getZ();
+        double bx  = (double) next.getX() - point.getX();
+        double by  = (double) next.getY() - point.getY();
+        double bz  = (double) next.getZ() - point.getZ();
+        double dot = ax * bx + ay * by + az * bz;
+        double cos = dot / Math.sqrt((ax * ax + ay * ay + az * az) * (bx * bx + by * by + bz * bz));
+        return Math.sqrt(Math.max(0, (1 - cos) / 2));
+    }
+
+    /**
+     * Adds copies of a point (none for an amount of 0 or less), blanked or lit.
+     */
+    private static void addCopies(IldaPoint originalPoint, List<IldaPoint> output, int amount, boolean blanked)
+    {
+        for (int i = 0; i < amount; i++)
+        {
+            IldaPoint copy = new IldaPoint(originalPoint);
+            copy.setBlanked(blanked);
+            output.add(copy);
+        }
+    }
+
+    /**
+     * A lit part of a frame: where the beam turns on (a blanked point), then the lit points until it turns off.
+     */
+    private record Part(List<IldaPoint> points)
+    {
+        PVector start()
+        {
+            return points.get(0).position;
+        }
+
+        PVector end()
+        {
+            return points.get(points.size() - 1).position;
+        }
+
+        /**
+         * The same lines, drawn the other way round. The segment arriving at a point is drawn in that point's colour,
+         * so reversed, every point takes the colour of the point that came after it.
+         */
+        Part reversed()
+        {
+            int             last     = points.size() - 1;
+            List<IldaPoint> reversed = new ArrayList<>(points.size());
+            IldaPoint       start    = new IldaPoint(points.get(last));
+            start.blanked = true;
+            reversed.add(start);
+            for (int i = last - 1; i >= 0; i--)
+            {
+                IldaPoint colour = points.get(i + 1);
+                IldaPoint point  = new IldaPoint(points.get(i));
+                point.colour = colour.colour;
+                point.blanked = colour.blanked;
+                point.palIndex = colour.palIndex;
+                reversed.add(point);
+            }
+            return new Part(reversed);
+        }
+
     }
 
     /**
@@ -303,21 +675,6 @@ public class Optimiser
     private static float clamp(float value, float low, float high)
     {
         return max(low, min(high, value));
-    }
-
-    private void addAngleDwellPoints(List<IldaPoint> points, int i, IldaPoint previousPoint, IldaPoint point,
-        IldaPoint nextPoint, float distancePreviousSQ)
-    {
-        if (nextPoint == null) {return;}
-        float distanceNextSQ         = calculateDistanceSquared(point, nextPoint);
-        float distancePreviousNextSQ = calculateDistanceSquared(previousPoint, nextPoint);
-        float factor                 = (distancePreviousSQ + distanceNextSQ) / distancePreviousNextSQ;
-        int   dwellPoints            = (int) (settings.angleDwellFactor * factor);
-        for (int dwellPoint = 0; dwellPoint < dwellPoints; dwellPoint++)
-        {
-            points.add(i, new IldaPoint(point));
-        }
-
     }
 
     private float calculateDistanceSquared(IldaPoint point1, IldaPoint point2)

@@ -22,8 +22,16 @@ public class OptimisationSettings
     float   angleDwellFactor = 1;
     boolean blankDwell       = true;
     int     blankDwellAmount = 11;
+    int     litDwellAmount    = 0;
+    int     colourShift       = 0;
+    boolean orderParts;
+    // Off by default, so existing projects keep their output
+    int     cornerDwellAmount = 0;
+    float   cornerDwellAngle  = 30;
     boolean clippingEnabled;
-    boolean reduceData       = true;
+    // Off by default: it never did anything before, so this keeps the output of existing projects the same
+    boolean reduceData        = false;
+    float   reduceDataAngle   = 1;
     float[] clipBounds       = new float[]{-1f, 1f, 1f, -1f};
 
     public OptimisationSettings()
@@ -33,11 +41,19 @@ public class OptimisationSettings
         clippingEnabled = true;
     }
 
+    /**
+     * @deprecated never did anything; corner dwell is {@link #getCornerDwellAmount()}
+     */
+    @Deprecated
     public float getAngleDwellFactor()
     {
         return angleDwellFactor;
     }
 
+    /**
+     * @deprecated never did anything; corner dwell is {@link #setCornerDwellAmount(int)}
+     */
+    @Deprecated
     public OptimisationSettings setAngleDwellFactor(float angleDwellFactor)
     {
         this.angleDwellFactor = angleDwellFactor;
@@ -63,6 +79,83 @@ public class OptimisationSettings
     public OptimisationSettings setBlankDwellAmount(int blankDwellAmount)
     {
         this.blankDwellAmount = blankDwellAmount;
+        return this;
+    }
+
+    /**
+     * How many lit copies of the last point of a lit part are added before the beam turns off, so the scanners reach
+     * the end of the line (and shapes close) before the laser goes off. Independent of {@link #isBlankDwell()}.
+     */
+    public int getLitDwellAmount()
+    {
+        return litDwellAmount;
+    }
+
+    public OptimisationSettings setLitDwellAmount(int litDwellAmount)
+    {
+        this.litDwellAmount = litDwellAmount;
+        return this;
+    }
+
+    /**
+     * By how many points the colours (including blanking) are delayed relative to the positions, to make up for the
+     * scanners lagging behind the laser, which switches almost instantly: a point's colour is only shown once the
+     * scanners have caught up with it. Negative brings the colours forward, for slow modulation. Applied last, after
+     * the dwell points.
+     */
+    public int getColourShift()
+    {
+        return colourShift;
+    }
+
+    public OptimisationSettings setColourShift(int colourShift)
+    {
+        this.colourShift = colourShift;
+        return this;
+    }
+
+    /**
+     * Whether the lit parts of a frame are put in the order (and direction) with the shortest blanked jumps between
+     * them. Happens before interpolation.
+     */
+    /**
+     * The most lit points added at a corner, for a line that turns right back; gentler corners get fewer. 0 switches
+     * corner dwell off. See {@link #getCornerDwellAngle()}.
+     */
+    public int getCornerDwellAmount()
+    {
+        return cornerDwellAmount;
+    }
+
+    public OptimisationSettings setCornerDwellAmount(int cornerDwellAmount)
+    {
+        this.cornerDwellAmount = cornerDwellAmount;
+        return this;
+    }
+
+    /**
+     * The turn, in degrees, a point needs to make to count as a corner. Below it, it's part of a curve (or a line)
+     * and gets no corner dwell.
+     */
+    public float getCornerDwellAngle()
+    {
+        return cornerDwellAngle;
+    }
+
+    public OptimisationSettings setCornerDwellAngle(float cornerDwellAngle)
+    {
+        this.cornerDwellAngle = cornerDwellAngle;
+        return this;
+    }
+
+    public boolean isOrderParts()
+    {
+        return orderParts;
+    }
+
+    public OptimisationSettings setOrderParts(boolean orderParts)
+    {
+        this.orderParts = orderParts;
         return this;
     }
 
@@ -128,11 +221,19 @@ public class OptimisationSettings
         return this;
     }
 
+    /**
+     * @deprecated never did anything; corner dwell is {@link #getCornerDwellAmount()}
+     */
+    @Deprecated
     public boolean isAngleDwell()
     {
         return angleDwell;
     }
 
+    /**
+     * @deprecated never did anything; corner dwell is {@link #setCornerDwellAmount(int)}
+     */
+    @Deprecated
     public OptimisationSettings setAngleDwell(boolean angleDwell)
     {
         this.angleDwell = angleDwell;
@@ -150,6 +251,26 @@ public class OptimisationSettings
         return this;
     }
 
+    /**
+     * The largest change of direction, in degrees, at a point that {@link #isReduceData() data reduction} may still
+     * remove. 0 only removes points that are exactly on a straight line.
+     */
+    public float getReduceDataAngle()
+    {
+        return reduceDataAngle;
+    }
+
+    public OptimisationSettings setReduceDataAngle(float reduceDataAngle)
+    {
+        this.reduceDataAngle = reduceDataAngle;
+        return this;
+    }
+
+    /**
+     * Whether points in the middle of a straight line (within {@link #getReduceDataAngle()}) in the same colour are
+     * removed. This happens before interpolation, which then spreads points evenly along the line again: without
+     * interpolation, lines get fewer points and are drawn faster, so they get dimmer.
+     */
     public boolean isReduceData()
     {
         return reduceData;
@@ -168,11 +289,18 @@ public class OptimisationSettings
         output.setFloat("maxDistBlank", maxDistBlank);
         output.setFloat("maxDistLit", maxDistLit);
         output.setBoolean("isAngleDwell", angleDwell);
+        output.setBoolean("blankDwell", blankDwell);
         output.setBoolean("isInterpolateBlanked", interpolateBlanked);
         output.setBoolean("isInterpolateLit", interpolateLit);
         output.setInt("blankDwellAmount", blankDwellAmount);
+        output.setInt("litDwellAmount", litDwellAmount);
+        output.setInt("colourShift", colourShift);
+        output.setBoolean("orderParts", orderParts);
+        output.setInt("cornerDwellAmount", cornerDwellAmount);
+        output.setFloat("cornerDwellAngle", cornerDwellAngle);
         output.setFloat("angleDwellFactor", angleDwellFactor);
         output.setBoolean("reduceData", reduceData);
+        output.setFloat("reduceDataAngle", reduceDataAngle);
         output.setBoolean("clippingEnabled", clippingEnabled);
         output.setJSONArray("clipBounds", new JSONArray(new FloatList(clipBounds)));
 
@@ -185,13 +313,24 @@ public class OptimisationSettings
         maxDistBlank = input.getFloat("maxDistBlank", maxDistBlank);
         maxDistLit = input.getFloat("maxDistLit", maxDistLit);
         angleDwell = input.getBoolean("isAngleDwell", angleDwell);
+        blankDwell = input.getBoolean("blankDwell", blankDwell);
         interpolateBlanked = input.getBoolean("isInterpolateBlanked", interpolateBlanked);
         interpolateLit = input.getBoolean("isInterpolateLit", interpolateLit);
         blankDwellAmount = input.getInt("blankDwellAmount", blankDwellAmount);
+        litDwellAmount = input.getInt("litDwellAmount", litDwellAmount);
+        colourShift = input.getInt("colourShift", colourShift);
+        orderParts = input.getBoolean("orderParts", orderParts);
+        cornerDwellAmount = input.getInt("cornerDwellAmount", cornerDwellAmount);
+        cornerDwellAngle = input.getFloat("cornerDwellAngle", cornerDwellAngle);
         angleDwellFactor = input.getFloat("angleDwellFactor", angleDwellFactor);
         reduceData = input.getBoolean("reduceData", reduceData);
+        reduceDataAngle = input.getFloat("reduceDataAngle", reduceDataAngle);
         clippingEnabled = input.getBoolean("clippingEnabled", clippingEnabled);
-        clipBounds = input.getJSONArray("clipBounds").getFloatArray();
+        JSONArray bounds = input.getJSONArray("clipBounds");
+        if (bounds != null && bounds.size() == 4)
+        {
+            clipBounds = bounds.getFloatArray();
+        }
     }
 
 
