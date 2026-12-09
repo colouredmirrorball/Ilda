@@ -60,7 +60,8 @@ public class IldaWriter {
             if (location == null) {
                 return;
             }
-            if (!location.endsWith(".ild") || !location.endsWith(".ILD")) {
+            if (!location.toLowerCase(java.util.Locale.ROOT).endsWith(".ild"))
+            {
                 location = location + ".ild";
             }
             File file = new File(location);
@@ -244,8 +245,10 @@ public class IldaWriter {
                 theBytes.add((byte) ((posx >> 8) & 0xff));
                 theBytes.add((byte) (posx & 0xff));
 
-                short posy = (short) (((point.getY() < -1) ? -1 :
-                    ((point.getY() > 1) ? 1 : point.getY())) * 32767);
+                // In ILDA files y points up, in frames it points down (-1 is the top): IldaReader flips it on the
+                // way in
+                short posy = (short) (((point.getY() < -1) ? 1 :
+                    ((point.getY() > 1) ? -1 : -point.getY())) * 32767);
                 theBytes.add((byte) ((posy >> 8) & 0xff));
                 theBytes.add((byte) (posy & 0xff));
 
