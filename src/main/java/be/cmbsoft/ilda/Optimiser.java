@@ -1,12 +1,11 @@
 package be.cmbsoft.ilda;
 
+import static java.lang.Math.max;
+import static java.lang.Math.min;
 import java.util.ArrayList;
 import java.util.List;
 
 import processing.core.PVector;
-
-import static java.lang.Math.max;
-import static java.lang.Math.min;
 
 /**
  * Optimises a frame or frame segments according to its OptimisationSettings.
@@ -35,73 +34,10 @@ public class Optimiser
         this.settings = settings;
     }
 
-    /**
-     * Optimise a list of points according to the settings loaded from the OptimisationSettings
-     * object. Note that this
-     * will not make a copy of the points, the original points might be adjusted and points can
-     * be removed/added to the
-     * list! If the original points need to be preserved, make a hard copy first.
-     *
-     * @param points some points that need to learn how to behave
-     * @return the same list of points that should now be safer to scan - no guarantees!
-     */
-
-    public List<IldaPoint> optimiseSegment(List<IldaPoint> points)
+    public static void clip(List<IldaPoint> points, float left, float up, float right, float down,
+        List<IldaPoint> output)
     {
-
-        if (settings.isClippingEnabled())
-        {
-            List<IldaPoint> clipped = clip(points);
-            points.clear();
-            points.addAll(clipped);
-        }
-        // Before interpolation, which fills in the new jumps
-        if (settings.isOrderParts())
-        {
-            List<IldaPoint> ordered = orderParts(points);
-            if (ordered != points)
-            {
-                points.clear();
-                points.addAll(ordered);
-            }
-        }
-        // Before interpolation: that spreads points evenly along the straight lines this leaves
-        if (settings.isReduceData())
-        {
-            List<IldaPoint> reduced = reduce(points);
-            points.clear();
-            points.addAll(reduced);
-        }
-        if (settings.interpolateBlanked || settings.interpolateLit)
-        {
-            float           maxDistBlankSQ = settings.maxDistBlank * settings.maxDistBlank;
-            float           maxDistLitSQ   = settings.maxDistLit * settings.maxDistLit;
-            List<IldaPoint> interpolated   = interpolate(points, maxDistBlankSQ, maxDistLitSQ);
-            points.clear();
-            points.addAll(interpolated);
-        }
-        // After interpolation, which only adds points on straight lines, so it doesn't add corners
-        if (settings.cornerDwellAmount > 0)
-        {
-            List<IldaPoint> cornered = cornerDwell(points);
-            points.clear();
-            points.addAll(cornered);
-        }
-        if (settings.blankDwell || settings.litDwellAmount > 0)
-        {
-            List<IldaPoint> dwelled = dwell(points);
-            points.clear();
-            points.addAll(dwelled);
-        }
-        // Last: it works on the points as they're sent
-        if (settings.colourShift != 0 && points.size() > 1)
-        {
-            List<IldaPoint> shifted = shiftColours(points, settings.colourShift);
-            points.clear();
-            points.addAll(shifted);
-        }
-
-        return points;
+        clip(points, left, up, right, down, 1, -1, output);
     }
 
     /**
@@ -541,28 +477,13 @@ public class Optimiser
 
     }
 
-    /**
-     * Removes everything outside the clip bounds. The blanked flag of a point determines whether the segment arriving
-     * at that point is lit, so a lit segment crossing the boundary gets a new point at the boundary: a blanked one
-     * where it enters the canvas and a lit one where it leaves. New points take the colour of the segment's end point
-     * (the one whose colour the segment is drawn in). Blanked segments are never split, as they're invisible anyway.
-     */
-    private List<IldaPoint> clip(List<IldaPoint> points)
+    public static void clip(List<IldaPoint> points, float left, float up, float right, float down, float front,
+        float back, List<IldaPoint> output)
     {
-        List<IldaPoint> output     = new ArrayList<>();
-        float[]         clipBounds = settings.getClipBounds();
-        if (clipBounds == null || clipBounds.length != 4)
-        {
-            throw new IllegalStateException("Invalid clipping bounds");
-        }
-        float left  = clipBounds[0];
-        float up    = clipBounds[1];
-        float right = clipBounds[2];
-        float down  = clipBounds[3];
         for (int index = 0; index < points.size(); index++)
         {
             IldaPoint point = points.get(index);
-            boolean   in    = isIn(point.position, left, up, right, down);
+            boolean in = isIn(point.position, left, up, right, down, front, back);
             if (in)
             {
                 // Always keep points in the canvas
@@ -583,7 +504,7 @@ public class Optimiser
                 // Lit segment entirely outside the canvas
                 continue;
             }
-            boolean nextIn = isIn(nextPoint.position, left, up, right, down);
+            boolean nextIn = isIn(nextPoint.position, left, up, right, down, front, back);
             double  tIn    = visible[0];
             double  tOut   = visible[1];
             if (!in && !nextIn && tIn >= tOut)
@@ -602,14 +523,104 @@ public class Optimiser
                 output.add(createPointOnSegment(point, nextPoint, tOut, false, left, up, right, down));
             }
         }
-        return output;
     }
 
-    private static boolean isIn(PVector position, float left, float up, float right, float down)
+    /**
+     * Optimise a list of points according to the settings loaded from the OptimisationSettings
+     * object. Note that this will not make a copy of the points, the original points might be adjusted and points can
+     * be removed/added to the list! If the original points need to be preserved, make a hard copy first.
+     *
+     * @param points some points that need to learn how to behave
+     * @return the same list of points that should now be safer to scan - no guarantees!
+     */
+
+    public List<IldaPoint> optimiseSegment(List<IldaPoint> points)
+    {
+
+        if (settings.isClippingEnabled())
+        {
+            List<IldaPoint> clipped = clip(points);
+            points.clear();
+            points.addAll(clipped);
+        }
+        // Before interpolation, which fills in the new jumps
+        if (settings.isOrderParts())
+        {
+            List<IldaPoint> ordered = orderParts(points);
+            if (ordered != points)
+            {
+                points.clear();
+                points.addAll(ordered);
+            }
+        }
+        // Before interpolation: that spreads points evenly along the straight lines this leaves
+        if (settings.isReduceData())
+        {
+            List<IldaPoint> reduced = reduce(points);
+            points.clear();
+            points.addAll(reduced);
+        }
+        if (settings.interpolateBlanked || settings.interpolateLit)
+        {
+            float           maxDistBlankSQ = settings.maxDistBlank * settings.maxDistBlank;
+            float           maxDistLitSQ   = settings.maxDistLit * settings.maxDistLit;
+            List<IldaPoint> interpolated   = interpolate(points, maxDistBlankSQ, maxDistLitSQ);
+            points.clear();
+            points.addAll(interpolated);
+        }
+        // After interpolation, which only adds points on straight lines, so it doesn't add corners
+        if (settings.cornerDwellAmount > 0)
+        {
+            List<IldaPoint> cornered = cornerDwell(points);
+            points.clear();
+            points.addAll(cornered);
+        }
+        if (settings.blankDwell || settings.litDwellAmount > 0)
+        {
+            List<IldaPoint> dwelled = dwell(points);
+            points.clear();
+            points.addAll(dwelled);
+        }
+        // Last: it works on the points as they're sent
+        if (settings.colourShift != 0 && points.size() > 1)
+        {
+            List<IldaPoint> shifted = shiftColours(points, settings.colourShift);
+            points.clear();
+            points.addAll(shifted);
+        }
+
+        return points;
+    }
+
+    private static boolean isIn(PVector position, float left, float up, float right, float down, float front,
+        float back)
     {
         float x = position.x;
         float y = position.y;
-        return x >= left && x <= right && y <= up && y >= down;
+        float z = position.z;
+        return x >= left && x <= right && y <= up && y >= down && z >= back && z <= front;
+    }
+
+    /**
+     * Removes everything outside the clip bounds. The blanked flag of a point determines whether the segment arriving
+     * at that point is lit, so a lit segment crossing the boundary gets a new point at the boundary: a blanked one
+     * where it enters the canvas and a lit one where it leaves. New points take the colour of the segment's end point
+     * (the one whose colour the segment is drawn in). Blanked segments are never split, as they're invisible anyway.
+     */
+    private List<IldaPoint> clip(List<IldaPoint> points)
+    {
+        List<IldaPoint> output     = new ArrayList<>();
+        float[]         clipBounds = settings.getClipBounds();
+        if (clipBounds == null || clipBounds.length != 4)
+        {
+            throw new IllegalStateException("Invalid clipping bounds");
+        }
+        float left  = clipBounds[0];
+        float up    = clipBounds[1];
+        float right = clipBounds[2];
+        float down  = clipBounds[3];
+        clip(points, left, up, right, down, output);
+        return output;
     }
 
     /**
